@@ -3,6 +3,7 @@
 // Also checks the build-check bytes against the real exe when it is installed.
 #include "../src/grid_start.cpp"
 
+#include <array>
 #include <algorithm>
 #include <cstdarg>
 #include <fstream>
@@ -410,8 +411,21 @@ static uintptr_t fake_restart(void *, void *, void *, void *)
     g_restart_calls++;
     return 1;
 }
+static bool g_no_switch;
+static std::vector<std::array<int, 3>> g_switches; // vehicle, AI, reason: what reached the game's controller switch
+static uint64_t fake_switch(void *, uint64_t v, uint32_t ai, int32_t reason)
+{
+    g_switches.push_back({int(v & 0xff), int(ai), reason});
+    return 7;
+}
 static int api_mixins(const SwoftyMixin *m, size_t n)
 {
+    if (!strcmp(m[0].target, "Game_Set_VehicleController_Thunk")) {
+        if (g_no_switch)
+            return 0;
+        *m[0].orig = reinterpret_cast<void *>(&fake_switch);
+        return 1;
+    }
     for (size_t i = 0; i < n; i++) {
         g_mixins.push_back(m[i]);
         if (m[i].orig)
@@ -801,9 +815,12 @@ static void reset(const char *name)
     s_pre_start = s_launch = s_net = s_ai = true;
     s_spool = 3.0f;
     s_spool_rpm = 10000.f;
+    s_gauge_style = GAUGE_AUTO;
     g_offline = false;
     g_race_label = false;
     g_red_restart = false;
+    g_held = 0;
+    g_switches.clear();
     g_pending_st = 0;
     g_table_down = false;
     g_table_late = -1;
@@ -1140,7 +1157,63 @@ static void test_formation_lap_leftover_no_pre_start()
     run_to_lights_out(11000);
 }
 
-// A red flag restart: the game holds the cars until its lights begin, so the start gets no Pre-Start.
+// A red flag restart with the game's controller switch: the drivers get their cars back for a Pre-Start of its own.
+static void test_red_flag_pre_start()
+{
+    int dummy = 0;
+    auto red_flag = [&] {
+        for (uint64_t v : {uint64_t(0), uint64_t(7)})
+            check(control_hook(&dummy, v, 1, CONTROL_SAFETY_CAR) == 7, "the switch runs the game's own");
+        restart_hook(reinterpret_cast<void *>(g_st->p()), nullptr, nullptr, nullptr);
+        g_sl->at<uint8_t>(SL_STATE) = 0;
+        g_st->at<float>(ST_DELAY) = 0;
+        g_routed = false;
+        g_switches.clear();
+    };
+    reset("red flag restart with a Pre-Start");
+    session_start("my_team", "race");
+    enter();
+    run_to_lights_out(11000);
+    ticks(3.0);
+    red_flag();
+    enter();
+    check(logged("the throttle is back for the Pre-Start"), "the restart is logged");
+    check(g_switches == std::vector<std::array<int, 3>>{{0, 0, CONTROL_SAFETY_CAR}, {7, 0, CONTROL_SAFETY_CAR}}, "both drivers get their car back, with the red flag's reason");
+    check(std::fabs(g_st->at<float>(ST_DELAY) - 5.f) < 1e-4f, "five seconds of Pre-Start");
+    frame_cb(1.0 / 60.0, nullptr);
+    check(g_phase.load() == P_PRE, "the Pre-Start runs");
+    run_to_lights_out(11000);
+    check(g_player_boost.load() > 0.99f, "the turbo is full at lights out");
+
+    g_switches.clear();
+    red_flag();
+    enter();
+    check(g_switches.size() == 2 && g_st->at<float>(ST_DELAY) > 4.9f, "a second red flag in the same race has its Pre-Start too");
+
+    reset("a safety car before the red flag");
+    session_start("my_team", "race");
+    control_hook(&dummy, 3, 1, CONTROL_SAFETY_CAR);
+    control_hook(&dummy, 3, 0, CONTROL_SAFETY_CAR);
+    red_flag();
+    enter();
+    check(g_switches.size() == 2, "a car the game gave back itself is left alone");
+
+    reset("red flag restart, Pre-Start off: no switch");
+    session_start("my_team", "race");
+    s_pre_start = false;
+    red_flag();
+    enter();
+    check(g_switches.empty() && g_st->at<float>(ST_DELAY) == 0.f, "the game's own restart, untouched");
+
+    reset("a new session forgets the cars");
+    session_start("my_team", "race");
+    control_hook(&dummy, 0, 1, CONTROL_SAFETY_CAR);
+    fire(SWOFTY_EVENT_SESSION_UNLOAD);
+    session_start("my_team", "race");
+    check(g_held.load() == 0, "none held");
+}
+
+// Without the switch, or with no car seen taken: the game holds the cars until its lights begin, so no Pre-Start.
 static void test_red_flag_restart()
 {
     reset("red flag restart");
@@ -2378,17 +2451,17 @@ static void test_native_hud()
     reset("the game draws the lights and the gauge");
     session_start("grand_prix", "race");
     frame_cb(1.0 / 60.0, nullptr);
-    check(g_spool_writes == 19 && leaf("view_model_data.hud_spool_gauge") == "0" && leaf("view_model_data.hud_spool_on") == "0",
-          "all 19 hidden once when the game HUD is there");
+    check(g_spool_writes == 22 && leaf("view_model_data.hud_spool_gauge") == "0" && leaf("view_model_data.hud_spool_on") == "0",
+          "all 22 hidden once when the game HUD is there");
     for (int i = 0; i < 5; i++)
         frame_cb(1.0 / 60.0, nullptr);
-    check(g_spool_writes == 19, "nothing more written outside a start");
+    check(g_spool_writes == 22, "nothing more written outside a start");
     enter();
     tick();
     tick();
     check(game_lights() && game_gauge(), "the game's lights and gauge show");
     check(!overlay_lights() && !painted("TURBO SPOOL"), "the overlay draws neither");
-    check(logged("game HUD lights and gauge: on (19 leaves)"), "logged");
+    check(logged("game HUD lights and gauge: on (22 leaves)"), "logged");
     bool lit = false, dark = false;
     for (int i = 0; i < 70 && !(lit && dark); i++) {
         tick();
@@ -2402,7 +2475,13 @@ static void test_native_hud()
     g_leaves.clear(); // the game rebuilt its view model
     g_native_refresh_at = 0;
     native_hud();
-    check(g_spool_writes - writes >= 19 && game_lights() && game_gauge(), "all of them again on the refresh");
+    check(game_lights() && game_gauge() && spool("idle") && spool("game"), "what shows is written again on the refresh");
+    check(g_spool_writes - writes <= 9, "and nothing else");
+    check(!spool("halo"), "the game's look without Project Halo");
+    s_gauge_style = GAUGE_HALO;
+    native_hud();
+    check(spool("halo") && !spool("game"), "the option picks Project Halo's look");
+    s_gauge_style = GAUGE_AUTO;
     g_player_boost = 0.43f;
     native_hud();
     check(game_slats() == 6 && !spool("full"), "43 %: 6 of 14 slats");
@@ -2411,13 +2490,13 @@ static void test_native_hud()
     check(game_slats() == 13 && !spool("full"), "not full yet: 13 slats");
     g_player_boost = 1.f;
     native_hud();
-    check(game_slats() == 0 && spool("full"), "full: the full row in place of the slats");
+    check(game_slats() == 0 && spool("full") && !spool("idle"), "full: the full row in place of the slats");
     g_car[PLAYER].rpm = 11000;
     ticks(5.2);
     check(g_phase.load() == P_LIGHTS, "the lights run");
     check(!spool("lamps") && game_gauge(), "the blue lamps go with the first red light, the gauge stays");
     run_to_lights_out(11000);
-    check(!spool("on") && !spool("gauge") && !spool("full"), "all gone at lights out");
+    check(!spool("on") && !spool("gauge") && !spool("full") && !spool("game") && !spool("idle"), "all gone at lights out");
     writes = g_spool_writes;
     launch_all(40.f, 2.0);
     check(g_spool_writes == writes, "nothing more in the run");
@@ -2997,6 +3076,7 @@ int main(int argc, char **)
     test_formation_lap_leftover();
     test_formation_lap_leftover_no_pre_start();
     test_red_flag_restart();
+    test_red_flag_pre_start();
     test_game_delay();
     test_only_f1_2026();
     test_no_revs();

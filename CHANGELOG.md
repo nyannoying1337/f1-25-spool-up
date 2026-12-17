@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 beta
+
+- **Red flag restarts: the Pre-Start is back.** Since 0.3.1 a restart after a red flag had no blue lights and left you only the red lights to spool the turbo, because the game gave you no throttle before them. Now you get the throttle and the full 5 seconds of Pre-Start, as at the race start.
+- **New turbo gauge:** it now looks like part of the game's HUD: the frame of the game's own prompts, in the game's font, with white slashes that turn green when the turbo is ready.
+- **A second look for Project Halo:** while Project Halo is on, the gauge is a glass capsule like its halo, with arcs that light up from the middle. The option *Turbo gauge look* sets it by hand.
+- It is still called Turbo Spool in the game's HUD customisation, and keeps the place and size you gave it.
+
 ## 0.3.3 beta
 
 - **Game updates:** Spool Up no longer goes idle after every game update. If the update only moved the game's code, Spool Up finds it at its new place and runs. If a part it needs was changed, only that part turns off (the safety net or the blue trackside panels), and the log says which. If the start itself was changed, Spool Up stays idle and you get the standard start, as before.

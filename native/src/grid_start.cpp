@@ -10,10 +10,12 @@
 // 5 s there delays the game's own sequence, so the lights, the AI reactions and the jump start rules are untouched. The
 // update skips the countdown while the session is paused, so the Pre-Start pauses with the game.
 //
-// Red flag restarts. The update sends MessageStartLightsBegin when the countdown ends, and the red flag system
-// (Sess_RedFlagSystem_PrepareRestart, 0x143584c00) subscribes to exactly that message for its restart. Players get no
-// throttle until then, so five more seconds of countdown are five seconds without one. A start that follows the red
-// flag's restart state (Sess_RedFlagToRestart_Enter, wrapped) gets no Pre-Start: the turbo spools under the red lights.
+// Red flag restarts. The red flag takes the cars from their drivers (controller switch, reason SAFETY_CAR) and the red
+// flag system (Sess_RedFlagSystem_PrepareRestart, 0x143584c00) gives them back on MessageStartLightsBegin, which the
+// update sends when the countdown ends. Five more seconds of countdown would be five seconds without a throttle. So at
+// a start that follows the red flag's restart state (Sess_RedFlagToRestart_Enter, wrapped) this mod gives the cars back
+// itself, with the game's own switch and reason, when Pre-Start begins: the game's later switch finds nothing to do.
+// Without the switch, that start gets no Pre-Start and the turbo spools under the red lights.
 //
 // Game builds. Steam F1 25 1.0.145 (build 26566308) and 1.0.141 (build 25251167) each have a table of the instructions
 // the offsets below were read from. The first table that matches the running game in full picks the build; with none,
@@ -63,7 +65,7 @@
 
 namespace {
 
-constexpr char GS_VERSION[] = "0.3.3";
+constexpr char GS_VERSION[] = "0.4.0";
 
 // Offsets, the same on both builds but the curve flag (GameBuild). On an exe none of the tables below
 // matches, find_moved() looks for the same instructions elsewhere, and a part whose instructions are gone stays off.
@@ -268,6 +270,9 @@ double g_ov_retry;
 using EnterFn = uintptr_t (*)(void *, void *, void *, void *);
 using PowertrainFn = void (*)(void *);
 EnterFn g_enter_orig, g_restart_orig;
+using ControlFn = uint64_t (*)(void *, uint64_t, uint32_t, int32_t); // system, vehicle, 1 the AI drives, reason
+ControlFn g_control_orig;
+constexpr int32_t CONTROL_SAFETY_CAR = 11; // the red flag's reason too
 PowertrainFn g_powertrain_orig;
 using ZoneFn = void (*)(void *, void *);
 ZoneFn g_zone_orig;
@@ -323,6 +328,8 @@ constexpr std::memory_order RELAXED = std::memory_order_relaxed;
 // Settings
 std::atomic<bool> s_pre_start{true}, s_launch{true}, s_net{true}, s_ai{true};
 std::atomic<float> s_spool{3.0f}, s_spool_rpm{10000.f};
+enum GaugeStyle : int { GAUGE_AUTO, GAUGE_GAME, GAUGE_HALO };
+std::atomic<int> s_gauge_style{GAUGE_AUTO}; // auto: Project Halo's look while that addon is loaded
 
 gs::Tuning tuning()
 {
@@ -350,6 +357,8 @@ void read_settings()
     tog("apply_to_ai", s_ai);
     sli("spool_seconds", s_spool, 1.f);
     sli("spool_rpm", s_spool_rpm, 1.f);
+    if (g_api->setting("gauge_style", SWOFTY_SETTING_CHOICE, &v) && v.choice)
+        s_gauge_style = !strcmp(v.choice, "halo") ? GAUGE_HALO : !strcmp(v.choice, "game") ? GAUGE_GAME : GAUGE_AUTO;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -378,6 +387,8 @@ std::atomic<const char *> g_end_request{nullptr};
 std::atomic<bool> g_offline{false};    // session.start: Grand Prix, Driver Career or My Team
 std::atomic<bool> g_race_label{false}; // session.start: the core's session label says race or sprint
 std::atomic<bool> g_red_restart{false}; // the red flag's restart state was entered: the next start is its restart
+std::atomic<void *> g_control_system{nullptr};
+std::atomic<uint32_t> g_held{0}; // bit per vehicle: the safety car or the red flag took it from its driver
 
 // Frame to overlay
 std::atomic<float> g_player_boost{0}, g_delay_left{0};
@@ -541,6 +552,20 @@ GridRead read_grid()
     return g;
 }
 
+// Gives the cars the red flag took back to their drivers. false: none was seen taken, or there is no switch.
+bool give_back_control()
+{
+    void *system = g_control_system.load();
+    uint32_t held = g_held.load();
+    if (!g_control_orig || !system || !held)
+        return false;
+    for (uint32_t v = 0; v < 32; v++)
+        if (held & (1u << v))
+            g_control_orig(system, v, 0, CONTROL_SAFETY_CAR);
+    g_held = 0;
+    return true;
+}
+
 void on_enter(uintptr_t st, uint8_t once)
 {
     uintptr_t sl = 0;
@@ -598,8 +623,9 @@ void on_enter(uintptr_t st, uint8_t once)
     }
     bool pre = s_pre_start.load();
     if (pre && red_restart) {
-        pre = false;
-        glog("StartLights enter: red flag restart, no Pre-Start: the game gives the throttle back when its lights begin");
+        pre = give_back_control();
+        glog(pre ? "StartLights enter: red flag restart, the throttle is back for the Pre-Start"
+                 : "StartLights enter: red flag restart, no Pre-Start: the game gives the throttle back when its lights begin");
     }
     if (!pre && !s_launch.load())
         return;
@@ -679,6 +705,19 @@ uintptr_t restart_hook(void *self, void *b, void *c, void *d)
 {
     g_red_restart = true;
     return g_restart_orig(self, b, c, d);
+}
+
+uint64_t control_hook(void *system, uint64_t vehicle, uint32_t ai, int32_t reason)
+{
+    uint8_t v = uint8_t(vehicle);
+    if (reason == CONTROL_SAFETY_CAR && v < 32) {
+        g_control_system = system;
+        if (ai)
+            g_held.fetch_or(1u << v);
+        else
+            g_held.fetch_and(~(1u << v));
+    }
+    return g_control_orig(system, vehicle, ai, reason);
 }
 
 void sample_car(uintptr_t pt, uintptr_t car, uintptr_t ers, LiveCar &l)
@@ -869,20 +908,22 @@ void lap_row(bool pre)
 }
 
 // The Pre-Start lights and the spool gauge, drawn by the game itself: the group spool_prestart that this addon's
-// archive adds beside the game's start lights (race_main.idf and race.ui, tools/native_hud/build.py). Each part shows
+// archive adds beside the game's start lights (race_main.idf and race.ui, tools/native_hud/build.py), and the gauge's own
+// HUD element with its two looks (tools/native_hud/build_gauge.py). Each part shows
 // while its view_model_data.hud_spool_* leaf is true (the core takes only view_model_data.hud* leaves). All of them are
-// written false once as soon as the game HUD is there, so the gauge stays hidden until the first start. Only changed leaves are written, and all of them again every
-// NATIVE_REFRESH_S while anything shows, because the game can rebuild its view model. When the game HUD refuses a
+// written false once as soon as the game HUD is there, so the gauge stays hidden until the first start. Only changed
+// leaves are written, and the true ones again every NATIVE_REFRESH_S while anything shows, because the game can rebuild
+// its view model (the core's queue holds 64 writes for all addons: not more than needed). When the game HUD refuses a
 // write, the overlay draws the lights and the gauge instead, as before.
 constexpr int NATIVE_SLATS = 14;
 constexpr double NATIVE_REFRESH_S = 2.0;
-enum NativeLeaf { NL_ON, NL_LAMPS, NL_LIT, NL_GAUGE, NL_FULL, NL_SLAT1, NL_COUNT = NL_SLAT1 + NATIVE_SLATS };
+enum NativeLeaf { NL_ON, NL_LAMPS, NL_LIT, NL_GAUGE, NL_FULL, NL_IDLE, NL_GAME, NL_HALO, NL_SLAT1, NL_COUNT = NL_SLAT1 + NATIVE_SLATS };
 const char *native_path(int i)
 {
     static char paths[NL_COUNT][40];
     static bool made = false;
     if (!made) {
-        const char *named[] = {"on", "lamps", "lit", "gauge", "full"};
+        const char *named[] = {"on", "lamps", "lit", "gauge", "full", "idle", "game", "halo"};
         for (int k = 0; k < NL_COUNT; k++)
             if (k < NL_SLAT1)
                 snprintf(paths[k], sizeof paths[k], "view_model_data.hud_spool_%s", named[k]);
@@ -902,6 +943,12 @@ bool native_ok() { return g_hud && g_hud_ok.load(RELAXED) && !g_native_refused.l
 // Lit slats out of NATIVE_SLATS for boost b (0..1): all of them only when full, as the overlay's gauge.
 int spool_slats(float b) { return b >= 1.f ? NATIVE_SLATS : std::min(NATIVE_SLATS - 1, std::max(0, int(b * float(NATIVE_SLATS)))); }
 
+bool gauge_halo()
+{
+    int style = s_gauge_style.load(RELAXED);
+    return style == GAUGE_HALO || (style == GAUGE_AUTO && GetModuleHandleW(L"halo_hud.dll"));
+}
+
 void native_hud()
 {
     if (!g_hud || g_native_refused.load(RELAXED))
@@ -919,6 +966,10 @@ void native_hud()
     want[NL_LIT] = lamps && flash_on();
     want[NL_GAUGE] = gauge;
     want[NL_FULL] = full;
+    want[NL_IDLE] = gauge && !full;
+    bool halo = gauge && gauge_halo();
+    want[NL_GAME] = gauge && !halo;
+    want[NL_HALO] = halo;
     for (int k = 0; k < NATIVE_SLATS; k++)
         want[NL_SLAT1 + k] = k < lit;
     bool shown = false; // anything this mod showed that the game still shows
@@ -934,7 +985,7 @@ void native_hud()
     if (refresh)
         g_native_refresh_at = now + NATIVE_REFRESH_S;
     for (int k = 0; k < NL_COUNT; k++) {
-        if (!refresh && g_native_known[k] && g_native_sent[k] == want[k])
+        if (g_native_known[k] && g_native_sent[k] == want[k] && !(refresh && want[k]))
             continue;
         int r = hud_bool(native_path(k), want[k]);
         if (r != SWOFTY_ASSET_OK) {
@@ -1604,6 +1655,7 @@ void on_event(const SwoftyEvent *ev, void *)
         g_offline = false;
         g_race_label = false;
         g_red_restart = false;
+        g_held = 0;
     }
     g_end_request = "session over";
 }
@@ -1896,7 +1948,7 @@ int init_impl(const SwoftyApi *api)
     }
     read_settings();
     if (api->watch_setting) {
-        for (const char *id : {"pre_start", "launch_model", "safety_net", "apply_to_ai", "spool_seconds", "spool_rpm"})
+        for (const char *id : {"pre_start", "launch_model", "safety_net", "apply_to_ai", "spool_seconds", "spool_rpm", "gauge_style"})
             api->watch_setting(id, [](const char *, const SwoftySettingValue *, void *) { read_settings(); }, nullptr);
     }
     for (auto &w : g_want)
@@ -1925,6 +1977,11 @@ int init_impl(const SwoftyApi *api)
         {"Sess_MarshalLights_UpdateZoneShader", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&zone_hook), reinterpret_cast<void **>(&g_zone_orig)},
     };
     int mr = api->register_mixins(mix, sizeof mix / sizeof mix[0] - (panels ? 0 : 1));
+    // On its own: without it only a red flag restart goes without its Pre-Start.
+    const SwoftyMixin control = {"Game_Set_VehicleController_Thunk", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&control_hook),
+                                 reinterpret_cast<void **>(&g_control_orig)};
+    if (int c = api->register_mixins(&control, 1); c != 1)
+        glog("no driver control switch (%d): red flag restarts go without Pre-Start", c);
 
     uint32_t tok = 0;
     const SwoftyEvents *ev = api->events;

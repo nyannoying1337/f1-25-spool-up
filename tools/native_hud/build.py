@@ -1,5 +1,4 @@
-"""Build Spool Up's game-native HUD: the blue Pre-Start lamps in the game's start lights, and the TURBO SPOOL gauge as
-its own element of the game's HUD editor (move, scale, opacity, on/off in HUD customisation).
+"""Build the blue Pre-Start lamps in the game's own start lights. (The turbo gauge: build_gauge.py.)
 
 usage: python build.py <addon folder> [work folder]
 
@@ -7,20 +6,11 @@ Stock inputs come from the launcher's baseline store (%LOCALAPPDATA%\\Swofty\\ba
 which the baseline lacks, are read from the game folder and must hold the same stock bytes. The Swofty repo's Python
 tools (pkg, idf, uinode, uiops, gfx_material) are read from env SWOFTY_TOOLS.
 
-What it writes (erp/*.erp, one overlay op each in erp/spool_hud.json):
+What it writes (one overlay op for each archive in erp/spool_hud.json, the gauge's too):
 - spool_hud.erp, into flow_race.erp and screens/race*.erp: race_main.idf with a group 'spool_prestart' beside the game's
   start lights (five unlit lamps from the game's own lamp art, five blue lit lamps), and race.ui with the nodes that
   show them from the DLL's leaves. Quads clone start_light.idf's 'bg' quad and bind its slot 'bg' to their own material.
-- spool_gauge.erp, into flow_race, flow_options and persistent (where the game keeps its HUD element scenes): the scene
-  art/osd/components/spool_up/spool_gauge.idf (capsule, 14 slats, the full row, the editor's selection box) and its
-  sprites. Quads clone indicator_wrong_way.idf's quad and bind its slot 'wrong_way'.
-- spool_template.erp, into flow_race and flow_options: templates/spool_up_templates.ui with the template
-  hud_spool_gauge, made from hud_indicator_wrong_way: the editor's on/off (osd_visibility_option) and the gauge's
-  nodes on the DLL's leaves. A new file, so Project Halo's hud_dynamic_templates.ui stays its own.
-- spool_layout.erp, into persistent: hud_layouts.uidl with the element spool_gauge in the 'default' layout, under
-  the game's start lights. The editor names it from lng_hud_component_spool_gauge (assets/text.json).
 """
-import copy
 import hashlib
 import json
 import os
@@ -74,29 +64,14 @@ LIGHTS_Y = -3.39            # race_main.idf: anchor_top > start_lights
 VM = '#view_model_data.hud_spool_'   # the core's hud.set takes only view_model_data.hud* leaves
 UI = '2025_asset_groups/ui_package/'
 
-# The gauge: its own HUD element
-WW_SCENE = P + 'art/osd/components/indicators/indicator_wrong_way.idf'
-WW_MESH = WW_SCENE + '/wrong_way?context=render'
-WW_MODEL = WW_MESH + '?model'
-DIAL = P + 'art/osd/components/dial/dial_complete.idf'
-TEMPLATES = P + 'templates/hud_dynamic_templates.ui'
-LAYOUTS = P + 'art/osd/screens/hud_layouts/hud_layouts.uidl'
-GAUGE_SCENE = P + 'art/osd/components/spool_up/spool_gauge.idf'
-GAUGE_UI = P + 'templates/spool_up_templates.ui'
-GAUGE_KEY = 'spool_gauge'           # the layout's dynamicKey and nameId; the editor's name is lng_hud_component_<key>
-GAUGE_TEMPLATE = 'hud_spool_gauge'
-GAUGE_Y = round(LIGHTS_Y - SP.CAP_Y / 100.0, 4)   # anchor_top: under the start lights, where the overlay drew it
-GAUGE_PREVIEW = 9                   # slats lit in the editor's picture
 GAUGE_ERPS = [UI + 'flow_race.erp', UI + 'flow_options.erp', UI + 'persistent.erp']
 TEMPLATE_ERPS = [UI + 'flow_race.erp', UI + 'flow_options.erp']
 LAYOUT_ERPS = [UI + 'persistent.erp']
 LAMP_SPRITES = ('lamp',)
-SLOT_OF = {'lamp': SLOT, 'base': 'wrong_way', 'slat': 'wrong_way', 'full': 'wrong_way'}
+SLOT_OF = {'lamp': SLOT}
 
 # The leaves (bool) the DLL writes and what each one shows. Keep in step with grid_start.cpp (NL_*).
 LAMP_LEAVES = ['on', 'lamps', 'lit']
-GAUGE_LEAVES = ['gauge', 'full'] + [f's{i:02d}' for i in range(1, SP.SLATS + 1)]
-LEAVES = LAMP_LEAVES + GAUGE_LEAVES
 
 
 def stock_path(rel):
@@ -298,48 +273,6 @@ def build_scene(race_main, lamp_scene, sp, embs):
     return _finish(B, stock_ids), len(B.names)
 
 
-def build_gauge_scene(ww_scene, dial_scene, sp, embs):
-    """The gauge's own scene, made from indicator_wrong_way.idf (a one-quad HUD element): Scene Root > the editor's
-    selection box (tl_customisation, br_customisation, as the dial has) and spool_gauge > the capsule, spool_s01..14 and
-    spool_full_on. Visible in the scene as the editor shows it (GAUGE_PREVIEW slats lit); in game every group is
-    bound to a leaf by hud_spool_gauge."""
-    idf = I.Idf(ww_scene)
-    idf.scenes[0].entry.set('name', Val('ui64', I.component_id(GAUGE_SCENE)))
-    B = Scene(idf.to_bytes(), GAUGE_SCENE, ww_scene, 'wrong_way', WW_MESH, 1.0)
-    assert [I._val(c.get('name')) for c in B.root['children'].items] == ['wrong_way']
-    B.root.set('children', Arr([], B.root['children'].tag))
-    dial = I.Idf(dial_scene).scenes[0].entry['scene']
-    for corner, x, y in (('tl_customisation', -1, 1), ('br_customisation', 1, -1)):
-        o = I.clone_node(_find(dial, corner))
-        _param(o, 'guid', _guid(corner))
-        o.set('position', _vec((x * (SP.CAP_W / 2 + SP.PAD) / 100.0, y * (SP.CAP_H / 2 + SP.PAD) / 100.0, 0.0)))
-        B.root['children'].items.append(o)
-
-    def su(px_x, px_y):   # px from the capsule's centre, y down -> scene units, y up
-        return (px_x / 100.0, -px_y / 100.0, 0.0)
-
-    gauge = B.null('spool_gauge', (0, 0, 0), hidden=False)
-    slats, full = [], None
-    for name, spr, cx, cy, w, h, layer in SP.layout(sp):
-        if name.startswith('spool_lamp'):
-            continue
-        q = B.quad(name, embs[spr], su(cx, cy - SP.CAP_Y), w / 100.0, h / 100.0, layer)
-        if name.startswith('spool_slat'):
-            # each slat in its own group so its bound visible shows it alone
-            i = int(name[-2:])
-            g = B.null(f'spool_s{i:02d}', (0, 0, 0), hidden=i > GAUGE_PREVIEW)
-            g['children'].items.append(q)
-            slats.append(g)
-        elif name == 'spool_full':
-            full = B.null('spool_full_on', (0, 0, 0))
-            full['children'].items.append(q)
-        else:
-            gauge['children'].items.append(q)
-    gauge['children'].items.extend(slats + [full])
-    B.root['children'].items.append(gauge)
-    return _finish(B, {}), len(B.names)
-
-
 # ---------------------------------------------------------------- template
 def _bool_prop(default, db):
     return U.obj(('value', Val('bool', bool(default))), ('dbentry', U.S(db)))
@@ -369,82 +302,6 @@ def _bound(root):
                 walk(v)
     walk(root)
     return bound
-
-
-def _strings(x):
-    if isinstance(x, Val):
-        return [x.value] if isinstance(x.value, str) else []
-    if isinstance(x, Obj):
-        return [s for _k, v in x.items for s in _strings(v)]
-    if isinstance(x, Arr):
-        return [s for v in x.items for s in _strings(v)]
-    return []
-
-
-def build_template(templates):
-    """templates/spool_up_templates.ui: the template hud_spool_gauge, a copy of hud_indicator_wrong_way (a HUD element
-    with the editor's on/off and nothing else) whose component is the gauge scene and whose osd_visibility_option holds
-    the gauge's nodes instead of the wrong-way sign's."""
-    p = Pkg(templates)
-    items = p.root['Templates'].items
-    names = [N.name(t) for t in items]
-    assert GAUGE_TEMPLATE not in names
-    t = copy.deepcopy(items[names.index('hud_indicator_wrong_way')])
-    N.rename_refs(t, 'hud_indicator_wrong_way', GAUGE_TEMPLATE)
-    t.items[N.PROPS]['name'].value = GAUGE_TEMPLATE
-    comps = t.items[N.COMPONENTS].items
-    assert len(comps) == 1 and comps[0]['componentId'].value == I.component_id(WW_SCENE), comps
-    comps[0]['componentId'].value = I.component_id(GAUGE_SCENE)
-    comps[0]['debugName'].value = GAUGE_SCENE[:-len('.idf')]
-    comps[0]['name'].value = GAUGE_KEY
-    osd = N.child(t, 'osd_visibility_option')
-    assert [N.name(c) for c in N.children(osd)] == ['are_we_driving_forward', 'wrong_way']
-    vis = osd.items[N.PROPS]['visible']
-    assert vis['dbentry'].value == 'visible' and vis['value'].value is True
-    for c in osd.items[N.COMMANDS].items:     # they fed the wrong-way sign's data node, which is gone
-        c['signals'].items = []
-    slats = [_grp(f's{i:02d}', f's{i:02d}', f'spool_s{i:02d}') for i in range(1, SP.SLATS + 1)]
-    osd.items[N.CHILDREN].items = [_grp('gauge', 'gauge', 'spool_gauge', slats + [_grp('full', 'full', 'spool_full_on')])]
-    N.fix_ids(t)
-    p.root['Templates'].items = [t]
-    out = p.to_bytes()
-    back = Pkg(out)
-    assert [N.name(x) for x in back.root['Templates'].items] == [GAUGE_TEMPLATE]
-    assert sorted(_bound(back.root)) == sorted(GAUGE_LEAVES), sorted(_bound(back.root))
-    left = [x for x in _strings(back.root) if 'wrong_way' in x or 'driving_forward' in x]
-    assert not left, left
-    return out
-
-
-def build_layouts(uidl):
-    """hud_layouts.uidl with the gauge in the 'default' layout: a copy of indicator_wrong_way's entry with no HUD
-    filter (shown in every HUD mode, as the lap counter), under anchor_top at the overlay gauge's old place."""
-    p = Pkg(uidl)
-    lays = p.root['layouts'].items
-    default = [x for x in lays if x['id'].value == 'default']
-    assert len(default) == 1
-    comps = default[0]['components'].items
-    keys = [c['eDynamicLayout.dynamicKey'].value for x in lays for c in x['components'].items]
-    assert GAUGE_KEY not in keys
-    src = [c for c in comps if c['nameId'].value == 'indicator_wrong_way']
-    assert len(src) == 1
-    e = copy.deepcopy(src[0])
-    assert e['xref'].value == I.component_id(WW_SCENE)
-    e['target'].value = 'anchor_top'
-    e['eDynamicLayout.dynamicTemplate'].value = GAUGE_TEMPLATE
-    e['eDynamicLayout.dynamicKey'].value = GAUGE_KEY
-    e['xref'].value = I.component_id(GAUGE_SCENE)
-    e['nameId'].value = GAUGE_KEY
-    e['position'].value = [0.0, GAUGE_Y, 0.0, 0.0]
-    N.drop_key(e, 'eDynamicLayout.dynamicFilter')
-    comps.append(e)
-    out = p.to_bytes()
-    back = Pkg(out)
-    stock = Pkg(uidl)
-    for a, b in zip(stock.root['layouts'].items, back.root['layouts'].items):
-        n = len(a['components'].items)
-        assert len(b['components'].items) == n + (a['id'].value == 'default'), a['id'].value
-    return out
 
 
 def build_ui(ui_bytes):
@@ -524,37 +381,23 @@ def main():
     os.makedirs(os.path.join(addon, 'erp'), exist_ok=True)
     race = stock_path(ERP)
     st = read(race, [RACE_MAIN, RACE_UI, LAMP_SCENE, BG_MAT, BG_TEX, LIGHTS_TEX, LAMP_MODEL, LAMP_EMB,
-                     WW_SCENE, WW_MODEL, DIAL, TEMPLATES])
-    st.update(read(stock_path(UI + 'persistent.erp'), [LAYOUTS]))
+                     ])
     assert b'\0bg\0' in b''.join(st[LAMP_MODEL]), 'start_light bg mesh slot'
-    assert b'\0wrong_way' in b''.join(st[WW_MODEL]), 'indicator_wrong_way mesh slot'
     head = struct.unpack('<10I', st[LIGHTS_TEX][0])
     assert head[2:5] == (FMT_BC7_SRGB, 128, 128) and head[7] == 2, head
     red = bc7.decode(st[LIGHTS_TEX][1][16384:32768], 128, 128)   # layer 1: the lit red lamp (set_red)
     assert red[..., 0].astype(int).sum() > 3 * red[..., 1].astype(int).sum(), 'layer 1 is not the red lamp'
     _same_in(ERPS[1:], [RACE_MAIN, RACE_UI, LAMP_SCENE, LAMP_MODEL, LAMP_EMB, BG_MAT], st)
-    _same_in(GAUGE_ERPS[1:], [WW_SCENE, WW_MODEL, DIAL], st)
 
-    sp = SP.sprites(red)
+    sp = {k: v for k, v in SP.sprites(red).items() if k in LAMP_SPRITES}
     res, embs = sprite_resources(sp, st[BG_MAT][0])
-    lamp_res = [r for r in res if any(f'/spool_{k}.' in r[0] for k in LAMP_SPRITES)]
-    gauge_res = [r for r in res if r not in lamp_res]
-    assert len(lamp_res) == 4 * len(LAMP_SPRITES) and len(gauge_res) == 4 * (len(sp) - len(LAMP_SPRITES))
     scene, n_lamps = build_scene(st[RACE_MAIN][0], st[LAMP_SCENE][0], sp, embs)
     ui = build_ui(st[RACE_UI][0])
-    gscene, n_gauge = build_gauge_scene(st[WW_SCENE][0], st[DIAL][0], sp, embs)
-    tpl = build_template(st[TEMPLATES][0])
-    lay = build_layouts(st[LAYOUTS][0])
 
     sizes = {
         'spool_hud': write_erp(addon, 'spool_hud', race, [(RACE_MAIN, 'UILayout', [scene], None),
                                                           (RACE_UI, 'UIDF', [ui], None)] +
-                               [(n, t, fr, None) for n, t, fr in lamp_res]),
-        'spool_gauge': write_erp(addon, 'spool_gauge', race, [(GAUGE_SCENE, 'UILayout', [gscene], WW_SCENE)] +
-                                 [(n, t, fr, None) for n, t, fr in gauge_res]),
-        'spool_template': write_erp(addon, 'spool_template', race, [(GAUGE_UI, 'UIDF', [tpl], TEMPLATES)]),
-        'spool_layout': write_erp(addon, 'spool_layout', stock_path(UI + 'persistent.erp'),
-                                  [(LAYOUTS, 'UIDL', [lay], None)]),
+                               [(n, t, fr, None) for n, t, fr in res]),
     }
     ops = {'schema_version': 1, 'ops': [
         {'op': 'overlay', 'erps': ERPS, 'source': 'erp/spool_hud.erp'},
@@ -565,19 +408,11 @@ def main():
     with open(os.path.join(addon, 'erp', 'spool_hud.json'), 'w', newline='\n') as f:
         json.dump(ops, f, indent=2)
         f.write('\n')
-    for nm, b in (('race_main.idf', scene), ('race.ui', ui), ('spool_gauge.idf', gscene),
-                  ('spool_up_templates.ui', tpl), ('hud_layouts.uidl', lay)):
+    for nm, b in (('race_main.idf', scene), ('race.ui', ui)):
         open(os.path.join(work, nm), 'wb').write(b)
-    bg = bc7.decode(st[BG_TEX][1], 128, 128)
-    for nm, state in (('pre', dict(pre=True, lit=True, gauge=True, level=9, full=False)),
-                      ('pre_off', dict(pre=True, lit=False, gauge=True, level=3, full=False)),
-                      ('full', dict(pre=False, lit=False, gauge=True, level=14, full=True))):
-        SP.preview(sp, red, bg, state, os.path.join(work, f'preview_{nm}.png'))
     print(f'race_main.idf {len(st[RACE_MAIN][0])} -> {len(scene)} bytes, {n_lamps} new elements; '
           f'race.ui {len(st[RACE_UI][0])} -> {len(ui)} bytes')
-    print(f'spool_gauge.idf {len(gscene)} bytes, {n_gauge} elements; {GAUGE_TEMPLATE} {len(tpl)} bytes; '
-          f'hud_layouts.uidl {len(st[LAYOUTS][0])} -> {len(lay)} bytes, {GAUGE_KEY} at anchor_top y {GAUGE_Y}')
-    print(f'{len(LEAVES)} leaves bound; erp sizes {sizes}')
+    print(f'{len(LAMP_LEAVES)} leaves bound; erp sizes {sizes}')
 
 
 if __name__ == '__main__':
