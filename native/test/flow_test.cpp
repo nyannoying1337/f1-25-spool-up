@@ -2750,7 +2750,7 @@ static void test_init()
     check(g_mixins.empty(), "another build: no hooks");
     check(logged("idle: this game build is none it knows (F1 25 1.0.145 (Steam build 26566308) differs at powertrain car and engine"),
           "another build: logged, with the newer build's first difference");
-    check(logged("F1 25 1.0.141 (Steam build 25251167) differs at lights update prologue (0x2d8fcc0)); standard starts"), "and the older one's");
+    check(logged("F1 25 1.0.141 (Steam build 25251167) differs at lights update prologue (0x2d8fcc0)), and the code it needs is not elsewhere in it"), "and the older one's");
     check(!g_frame_fn, "another build: no frame callback");
     image[BUILDS[0].checks[7].rva] ^= 0xff;
 
@@ -2854,10 +2854,112 @@ static void check_exe(const wchar_t *path, const char *label, const GameBuild *w
     CloseHandle(f);
 }
 
+// An update that only moved the code: the older build's instructions are found in the installed exe, mapped as the loader
+// maps it, with the newer build's curve flag read from the code.
+static void test_moved_in_real_exe(const wchar_t *path)
+{
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr);
+    auto base = reinterpret_cast<uintptr_t>(m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : nullptr);
+    check(base != 0, "mapped as an image");
+    if (base) {
+        for (const auto &b : BUILDS) {
+            Moved r = find_moved(base, b);
+            for (int p = 0; p < 3; p++)
+                check(r.ok[p], r.missing[p] ? r.missing[p] : "a part not found in the installed game");
+            printf("flow_test: %s's code found in the installed game, curve flag 0x%zx\n", b.name, size_t(r.curve_flag));
+        }
+        UnmapViewOfFile(reinterpret_cast<void *>(base));
+    }
+    if (m)
+        CloseHandle(m);
+    CloseHandle(f);
+}
+
+// Each group of checks moved by its own distance, as an update does it; then one instruction at a time changed.
+static void test_moved()
+{
+    g_test = "moved code";
+    static SwoftyApi api = make_api();
+    const GameBuild &b = BUILDS[0];
+    const size_t size = 0x4900000;
+    auto *image = static_cast<uint8_t *>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    g_image = reinterpret_cast<uintptr_t>(image);
+    auto shift_of = [](uintptr_t rva) { return intptr_t(0x1230 + ((rva >> 20) - 0x2c) * 0x110); }; // one shift per megabyte
+    auto put = [&](const char *change) {
+        memset(image, 0xcc, size);
+        auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(image);
+        dos->e_magic = IMAGE_DOS_SIGNATURE;
+        dos->e_lfanew = 0x100;
+        auto *nt = reinterpret_cast<IMAGE_NT_HEADERS64 *>(image + 0x100);
+        nt->Signature = IMAGE_NT_SIGNATURE;
+        nt->OptionalHeader.SizeOfImage = DWORD(size);
+        for (size_t i = 0; i < b.n; i++) {
+            const CodeCheck &c = b.checks[i];
+            uint8_t *p = image + c.rva + shift_of(c.rva);
+            memcpy(p, c.bytes, c.n);
+            if (!strcmp(c.what, "deploy curve call")) { // the callee moved by another distance
+                int32_t d;
+                memcpy(&d, p + 11, 4);
+                d += int32_t(shift_of(check_named(b, "curve last index")->rva) - shift_of(c.rva));
+                memcpy(p + 11, &d, 4);
+            }
+            if (!strcmp(c.what, "deploy curve flag"))
+                p[3] = 0x6a;
+            if (change && !strcmp(c.what, change))
+                p[0] ^= 0xff;
+        }
+    };
+    g_api = &api;
+    g_settings = {{"pre_start", 1}, {"launch_model", 1}, {"safety_net", 1}, {"apply_to_ai", 1}, {"spool_seconds", 3}, {"spool_rpm", 10000}};
+    auto init = [&](const char *change) {
+        put(change);
+        g_mixins.clear();
+        g_logs.clear();
+        g_curve_flag = 0;
+        SwoftyAddonInit(&api);
+    };
+    init(nullptr);
+    check(g_mixins.size() == 4 && g_net_ok && g_curve_flag == 0x1a6a, "everything on, with the flag read from the code");
+    check(logged(" runs on a newer game build"), "and logged");
+    init("engine speed");
+    check(g_mixins.empty() && logged("the code it needs is not elsewhere in it"), "an instruction of the start gone: idle");
+    init("curve first sample");
+    check(g_mixins.size() == 4 && !g_net_ok && logged("safety net off on this game build"), "one of the curve's: only the safety net off");
+    init("blue flag, mode");
+    check(g_mixins.size() == 3 && g_net_ok && logged("trackside panels off on this game build"), "one of the panels': only the panels off");
+    for (const auto &m : g_mixins)
+        check(strcmp(m.target, "Sess_MarshalLights_UpdateZoneShader") != 0, "and their hook is the one left out");
+    for (size_t i = 0; i < b.n; i++) {
+        Part part = part_of(b.checks[i]);
+        if (part == PART_NONE)
+            continue;
+        put(b.checks[i].what);
+        check(!find_moved(g_image, b).ok[part], b.checks[i].what);
+    }
+    // The same code twice: which one is the game's is a guess.
+    put(nullptr);
+    const CodeCheck *twice = check_named(b, "lights reset, enabled flag");
+    memcpy(image + twice->rva + shift_of(twice->rva) + 0x100, twice->bytes, twice->n);
+    check(!find_moved(g_image, b).ok[PART_START], "found twice is not found");
+    VirtualFree(image, 0, MEM_RELEASE);
+    g_mixins.clear();
+    g_logs.clear();
+    g_frame_fn = nullptr;
+    g_net_ok = true;
+}
+
 static void test_real_exe()
 {
     g_test = "real exe";
-    check_exe(L"F:\\SteamLibrary\\steamapps\\common\\F1 25\\F1_25.exe", "the installed game", nullptr);
+    // build.sh names the installed exe in GAME_EXE, as a Unix path: wine shows it under Z:.
+    wchar_t env[1024] = L"Z:", path[1024] = L"F:\\SteamLibrary\\steamapps\\common\\F1 25\\F1_25.exe";
+    if (GetEnvironmentVariableW(L"GAME_EXE", env + 2, 1000))
+        wcscpy(path, env[2] == L'/' ? env : env + 2);
+    check_exe(path, "the installed game", nullptr);
+    test_moved_in_real_exe(path);
     check_exe(L"F:\\f1-25-exe-backup\\steam-25251167\\F1_25.exe", "the saved 1.0.141 exe", &BUILDS[1]);
     const float none[4] = {};
     check(!memcmp(PANEL_OFF, none, 16), "off is all zero, as the game's update writes it");
@@ -2875,7 +2977,7 @@ static void test_manifest()
     for (const char *id : {"pre_start", "launch_model", "safety_net", "apply_to_ai", "spool_seconds", "spool_rpm"})
         check(s.find(std::string("\"id\": \"") + id + "\"") != std::string::npos, id);
     check(s.find("ice_share") == std::string::npos, "the 2025-car slider is gone");
-    check(s.find("\"game_builds\": [\"=25251167\", \"=26566308\"]") != std::string::npos, "the manifest names the two builds the code knows");
+    check(s.find("\"game_builds\": [\">=25251167\"]") != std::string::npos, "the manifest allows the oldest build the code knows and any later one");
 }
 
 int main(int argc, char **)
@@ -2883,6 +2985,7 @@ int main(int argc, char **)
     g_verbose = argc > 1;
     AddVectoredExceptionHandler(1, count_faults);
     build_world();
+    test_moved();
     test_init();
     test_real_exe();
     test_offsets();

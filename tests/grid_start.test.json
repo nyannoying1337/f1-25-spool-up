@@ -36,7 +36,7 @@
           "max": 0
         },
         {
-          "log": "\\[gridstart\\] [0-9.]+ runs on F1 25 1\\.0\\.14[15] \\(Steam build [0-9]+\\)",
+          "log": "\\[gridstart\\] [0-9.]+ runs on (F1 25 1\\.0\\.14[15] \\(Steam build [0-9]+\\)|a newer game build)",
           "min": 1
         },
         {

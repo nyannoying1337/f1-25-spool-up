@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3 beta
+
+- **Game updates:** Spool Up no longer goes idle after every game update. If the update only moved the game's code, Spool Up finds it at its new place and runs. If a part it needs was changed, only that part turns off (the safety net or the blue trackside panels), and the log says which. If the start itself was changed, Spool Up stays idle and you get the standard start, as before.
+- **Swofty Launcher:** needs 1.9.74 or later, the first with the engine power setting the launch physics use.
+- **Build:** `native/build.sh` runs the tests and builds the DLL on Linux.
+
 ## 0.3.2 beta
 
 - **F1 25 1.0.145:** Spool Up now runs on the game's 1.0.145 update (Steam build 26566308), and still on 1.0.141. With 0.3.1 on 1.0.145, Spool Up stayed idle and every start was the standard one.

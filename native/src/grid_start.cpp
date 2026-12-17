@@ -63,10 +63,10 @@
 
 namespace {
 
-constexpr char GS_VERSION[] = "0.3.2";
+constexpr char GS_VERSION[] = "0.3.3";
 
-// Offsets, the same on both builds but the curve flag (GameBuild). The build checks below turn the whole mod off on any
-// other exe.
+// Offsets, the same on both builds but the curve flag (GameBuild). On an exe none of the tables below
+// matches, find_moved() looks for the same instructions elsewhere, and a part whose instructions are gone stays off.
 constexpr uintptr_t ST_SESSION = 0xc98;    // session: +0x1e8 state, +0x1a8 descriptor
 constexpr uintptr_t ST_LIGHTS = 0xdb0;     // StartLights *
 constexpr uintptr_t ST_ONCE = 0xdc8;       // u8, set by the enter's first run
@@ -240,8 +240,10 @@ const GameBuild BUILDS[] = {
     {"F1 25 1.0.141 (Steam build 25251167)", CHECKS_1_0_141, sizeof CHECKS_1_0_141 / sizeof CHECKS_1_0_141[0], 0x1a62},
 };
 
-// The running build's curve flag. Init sets it before it installs a hook; only the hooks read it.
+// The running build's curve flag, and whether the deploy curve's code is the one the safety net was written for. Init sets
+// both before it installs a hook.
 uintptr_t g_curve_flag = 0x1a62;
+bool g_net_ok = true;
 
 constexpr uint32_t MAX_CARS = 26;
 constexpr uint32_t SAMPLE_EVERY = 6;      // of the 360 substeps a second: 60 samples per car
@@ -1201,7 +1203,7 @@ void launch_frame(float dt, const gs::Tuning &t)
             c.moved_speed = speed;
         }
         float moving = c.moved_s < 0.f ? 0.f : since - c.moved_s;
-        if (s_net.load() && !c.checked && moving >= t.detect_s) {
+        if (g_net_ok && s_net.load() && !c.checked && moving >= t.detect_s) {
             c.checked = true;
             if (!reached && gs::low_output(speed, speed - c.moved_speed, moving, c.boost, t)) {
                 c.flagged = true;
@@ -1655,6 +1657,205 @@ const GameBuild *running_build(char *why, size_t cap)
     return nullptr;
 }
 
+// An exe no table matches: a game update that only moved the code keeps the instructions, so the newest table's are looked
+// for around where they were. Rows that lie together must be found together, by one shift, at one place only. The offsets
+// this mod uses are inside those instructions, so a changed offset is a missing instruction. Only the calls' distances and
+// the curve flag may differ: the two calls with a known target must reach it, and the flag is read from its instruction.
+enum Part : uint8_t { PART_START, PART_NET, PART_PANELS, PART_NONE };
+
+bool starts_with(const char *s, const char *with) { return strncmp(s, with, strlen(with)) == 0; }
+
+Part part_of(const CodeCheck &c)
+{
+    for (const char *n : {"curve ", "deploy curve", "cap: curve", "the loader's"})
+        if (starts_with(c.what, n))
+            return PART_NET;
+    for (const char *n : {"zone ", "two values", "the send", "panels off", "blue flag"})
+        if (starts_with(c.what, n))
+            return PART_PANELS;
+    // Seven bytes, four of them a distance: nothing to search for. It only documents the red flag's order of events.
+    return starts_with(c.what, "red flag system") ? PART_NONE : PART_START;
+}
+
+struct Span {
+    size_t from, to;
+};
+
+// The bytes of a check that a move changes.
+Span loose_bytes(const CodeCheck &c)
+{
+    if (!strcmp(c.what, "deploy curve call"))
+        return {11, 15};
+    if (!strcmp(c.what, "the send") || !strcmp(c.what, "zone update call"))
+        return {1, 5};
+    if (starts_with(c.what, "red flag restart state"))
+        return {8, 12};
+    if (!strcmp(c.what, "deploy curve flag"))
+        return {3, 7};
+    return {0, 0};
+}
+
+struct Moved {
+    bool ok[3] = {};            // by Part
+    const char *missing[3] = {}; // the first check of the part that was not found
+    uintptr_t curve_flag = 0;
+};
+
+struct Image {
+    const uint8_t *base;
+    size_t size;
+};
+
+bool check_at(const Image &m, const CodeCheck &c, intptr_t shift)
+{
+    uintptr_t rva = c.rva + shift;
+    if (rva >= m.size || c.n > m.size - rva)
+        return false;
+    Span l = loose_bytes(c);
+    const uint8_t *p = m.base + rva;
+    return !memcmp(p, c.bytes, l.from ? l.from : c.n) && (!l.from || !memcmp(p + l.to, c.bytes + l.to, c.n - l.to));
+}
+
+struct Group {
+    const CodeCheck *row[64];
+    size_t n, solid; // solid: bytes to recognise it by
+    Part part;
+    bool found;
+    intptr_t shift;
+};
+
+// The one shift within `range` of `around` that fits every row of the group.
+bool find_group(const Image &m, Group &g, intptr_t around, intptr_t range)
+{
+    const CodeCheck *key = g.row[0];
+    for (size_t i = 1; i < g.n; i++) {
+        Span a = loose_bytes(*g.row[i]), b = loose_bytes(*key);
+        if (g.row[i]->n - (a.to - a.from) > key->n - (b.to - b.from))
+            key = g.row[i];
+    }
+    size_t hits = 0;
+    for (intptr_t s = around - range; s <= around + range && hits < 2; s++) {
+        intptr_t at = intptr_t(key->rva) + s;
+        if (at < 0 || size_t(at) >= m.size)
+            continue;
+        if (m.base[at] != key->bytes[0] || !check_at(m, *key, s))
+            continue;
+        bool all = true;
+        for (size_t i = 0; i < g.n && all; i++)
+            all = check_at(m, *g.row[i], s);
+        if (all) {
+            g.shift = s;
+            hits++;
+        }
+    }
+    return hits == 1;
+}
+
+const CodeCheck *check_named(const GameBuild &b, const char *what)
+{
+    for (size_t i = 0; i < b.n; i++)
+        if (!strcmp(b.checks[i].what, what))
+            return &b.checks[i];
+    return nullptr;
+}
+
+Moved find_moved_in(const Image &m, const GameBuild &b)
+{
+    constexpr uintptr_t TOGETHER = 0x1000;   // rows this close are in one function or its neighbour
+    constexpr intptr_t WIDE = 0x400000, NEAR_BY = 0x40000;
+    constexpr size_t SOLID = 24;
+    static Group g[64];
+    size_t groups = 0;
+    Moved r;
+    for (size_t i = 0; i < b.n; i++) {
+        const CodeCheck &c = b.checks[i];
+        Part part = part_of(c);
+        if (part == PART_NONE)
+            continue;
+        size_t k = 0;
+        while (k < groups && (g[k].part != part || (c.rva > g[k].row[0]->rva ? c.rva - g[k].row[0]->rva : g[k].row[0]->rva - c.rva) >= TOGETHER))
+            k++;
+        if (k == groups) {
+            g[groups++] = Group{};
+            g[k].part = part;
+        }
+        Span l = loose_bytes(c);
+        g[k].row[g[k].n++] = &c;
+        g[k].solid += c.n - (l.to - l.from);
+    }
+    for (size_t i = 0; i < groups; i++)
+        if (g[i].solid >= SOLID)
+            g[i].found = find_group(m, g[i], 0, WIDE);
+    for (size_t i = 0; i < groups; i++) { // a short one only near where its nearest long one went
+        if (g[i].solid >= SOLID)
+            continue;
+        const Group *near_by = nullptr;
+        uintptr_t best = ~uintptr_t(0);
+        for (size_t k = 0; k < groups; k++) {
+            uintptr_t a = g[i].row[0]->rva, o = g[k].row[0]->rva, d = a > o ? a - o : o - a;
+            if (g[k].solid >= SOLID && g[k].found && d < best) {
+                best = d;
+                near_by = &g[k];
+            }
+        }
+        g[i].found = near_by && find_group(m, g[i], near_by->shift, NEAR_BY);
+    }
+    for (bool &ok : r.ok)
+        ok = true;
+    for (size_t i = 0; i < groups; i++)
+        if (!g[i].found && r.ok[g[i].part]) {
+            r.ok[g[i].part] = false;
+            r.missing[g[i].part] = g[i].row[0]->what;
+        }
+    auto now = [&](const char *what) -> uintptr_t {
+        const CodeCheck *c = check_named(b, what);
+        for (size_t i = 0; c && i < groups; i++)
+            for (size_t k = 0; k < g[i].n; k++)
+                if (g[i].row[k] == c)
+                    return c->rva + g[i].shift;
+        return 0;
+    };
+    auto dword = [&](uintptr_t rva) {
+        int32_t v;
+        memcpy(&v, m.base + rva, sizeof v);
+        return v;
+    };
+    auto drop = [&](Part p, const char *what) {
+        r.ok[p] = false;
+        r.missing[p] = what;
+    };
+    if (r.ok[PART_NET]) {
+        uintptr_t call = now("deploy curve call");
+        r.curve_flag = uintptr_t(dword(now("deploy curve flag") + 3));
+        if (call + 15 + dword(call + 11) != now("curve last index"))
+            drop(PART_NET, "deploy curve call");
+        else if (r.curve_flag < ERS_DEPLOY || r.curve_flag > ERS_DEPLOY + 0x100)
+            drop(PART_NET, "deploy curve flag");
+    }
+    if (r.ok[PART_PANELS]) {
+        constexpr uintptr_t INTO = 7; // the arguments are this far into the zone update
+        uintptr_t call = now("zone update call");
+        if (call + 5 + dword(call + 1) != now("zone update arguments") - INTO)
+            drop(PART_PANELS, "zone update call");
+    }
+    return r;
+}
+
+Moved find_moved(uintptr_t base, const GameBuild &b)
+{
+    __try {
+        auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+            return {};
+        auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE)
+            return {};
+        return find_moved_in({reinterpret_cast<const uint8_t *>(base), nt->OptionalHeader.SizeOfImage}, b);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return {};
+    }
+}
+
 template <class T> const T *core_table(const char *exp)
 {
     HMODULE core = GetModuleHandleW(L"swofty_core.dll");
@@ -1671,12 +1872,28 @@ int init_impl(const SwoftyApi *api)
     }
     char why[320] = "";
     const GameBuild *build = running_build(why, sizeof why);
-    if (!build) {
-        glog("%s idle: this game build is none it knows (%s); standard starts", GS_VERSION, why);
-        return 1;
+    bool panels = true;
+    g_net_ok = true;
+    if (build) {
+        g_curve_flag = build->curve_flag;
+        glog("%s runs on %s", GS_VERSION, build->name);
+    } else {
+        Moved m = find_moved(api->module_base(), BUILDS[0]);
+        if (!m.ok[PART_START]) {
+            glog("%s idle: this game build is none it knows (%s), and the code it needs is not elsewhere in it (%s); standard starts", GS_VERSION, why,
+                 m.missing[PART_START] ? m.missing[PART_START] : "not readable");
+            return 1;
+        }
+        g_net_ok = m.ok[PART_NET];
+        panels = m.ok[PART_PANELS];
+        if (g_net_ok)
+            g_curve_flag = m.curve_flag;
+        glog("%s runs on a newer game build: the code it knows from %s was found where the update moved it", GS_VERSION, BUILDS[0].name);
+        if (!g_net_ok)
+            glog("safety net off on this game build: %s not found", m.missing[PART_NET]);
+        if (!panels)
+            glog("trackside panels off on this game build: %s not found", m.missing[PART_PANELS]);
     }
-    g_curve_flag = build->curve_flag;
-    glog("%s runs on %s", GS_VERSION, build->name);
     read_settings();
     if (api->watch_setting) {
         for (const char *id : {"pre_start", "launch_model", "safety_net", "apply_to_ai", "spool_seconds", "spool_rpm"})
@@ -1703,10 +1920,11 @@ int init_impl(const SwoftyApi *api)
     const SwoftyMixin mix[] = {
         {"Sess_StartLights_Enter", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&enter_hook), reinterpret_cast<void **>(&g_enter_orig)},
         {"Car_Powertrain_Step", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&powertrain_hook), reinterpret_cast<void **>(&g_powertrain_orig)},
-        {"Sess_MarshalLights_UpdateZoneShader", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&zone_hook), reinterpret_cast<void **>(&g_zone_orig)},
         {"Sess_RedFlagToRestart_Enter", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&restart_hook), reinterpret_cast<void **>(&g_restart_orig)},
+        // Last: left out when its code was not found.
+        {"Sess_MarshalLights_UpdateZoneShader", SWOFTY_MIXIN_WRAP, 0, reinterpret_cast<void *>(&zone_hook), reinterpret_cast<void **>(&g_zone_orig)},
     };
-    int mr = api->register_mixins(mix, sizeof mix / sizeof mix[0]);
+    int mr = api->register_mixins(mix, sizeof mix / sizeof mix[0] - (panels ? 0 : 1));
 
     uint32_t tok = 0;
     const SwoftyEvents *ev = api->events;
